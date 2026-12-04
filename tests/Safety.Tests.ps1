@@ -4,6 +4,7 @@
 # exactly the regenerable folders are removed and every protected file survives.
 
 $ErrorActionPreference = 'Stop'
+$ps = (Get-Process -Id $PID).Path   # run the tool under the same PowerShell as the tests
 $tool = Join-Path $PSScriptRoot '..\devsweep.ps1' | Resolve-Path
 $box = Join-Path ([IO.Path]::GetTempPath()) ("devsweep-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $outside = "$box-outside"
@@ -52,7 +53,7 @@ try {
     cmd /c mklink /J "$box\plainNode\node_modules\linked" "$outside" | Out-Null
 
     # ---- scan ---------------------------------------------------------------------------
-    $json = & powershell -NoProfile -ExecutionPolicy Bypass -File $tool -Path $box -Projects -Json | Out-String
+    $json = & $ps -NoProfile -ExecutionPolicy Bypass -File $tool -Path $box -Projects -Json | Out-String
     $r = $json | ConvertFrom-Json
     $found = @($r.items | ForEach-Object { $_.path.Substring($box.Length + 1) })
     $prot = @{}; foreach ($p in $r.protected) { $prot[$p.path.Substring($box.Length + 1)] = $p.reason }
@@ -80,7 +81,7 @@ try {
     Check ($venv -and -not $venv.selected) 'venv is caution (not pre-selected)'
 
     # ---- clean --------------------------------------------------------------------------
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $tool -Path $box -Projects -Yes -NoBanner -NoColor | Out-Null
+    & $ps -NoProfile -ExecutionPolicy Bypass -File $tool -Path $box -Projects -Yes -NoBanner -NoColor | Out-Null
     Write-Host "`n  Clean" -ForegroundColor Cyan
     Check (-not (Test-Path "$repo\app\build")) 'flutter build removed'
     Check (-not (Test-Path "$repo\web\node_modules")) 'node_modules removed'
