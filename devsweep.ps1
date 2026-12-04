@@ -51,7 +51,7 @@ param(
 #  Identity
 # --------------------------------------------------------------------------------------
 $script:AppName    = 'DevSweep'
-$script:AppVersion = '1.0.0'
+$script:AppVersion = '1.1.0'
 $script:Author     = 'Savan Gadhiya'
 $script:GitHubUser = 'savangadhiya2003'
 $script:RepoSlug   = 'savangadhiya2003/devsweep'
@@ -103,6 +103,8 @@ namespace DevSweepCore
         public int Errors;
         public string FirstError;
         public bool RootRemoved;
+        internal Action<long> Progress;
+        internal int Last;
     }
 
     public static class Engine
@@ -218,7 +220,7 @@ namespace DevSweepCore
             return true;
         }
 
-        public static List<Candidate> Scan(string root, Rule[] rules, string[] skipNames, string[] skipPaths, int maxDepth, Action<string> progress)
+        public static List<Candidate> Scan(string root, Rule[] rules, string[] skipNames, string[] skipPaths, int maxDepth, Action<string, int, int> progress)
         {
             List<Candidate> found = new List<Candidate>();
             Dictionary<string, List<Rule>> exact = new Dictionary<string, List<Rule>>(StringComparer.OrdinalIgnoreCase);
@@ -239,13 +241,15 @@ namespace DevSweepCore
             if (skipPaths != null) foreach (string s in skipPaths) if (!string.IsNullOrEmpty(s)) skipP[Norm(s)] = true;
 
             int last = Environment.TickCount;
+            int visited = 0;
             Stack<KeyValuePair<string, int>> stack = new Stack<KeyValuePair<string, int>>();
             stack.Push(new KeyValuePair<string, int>(root, 0));
             while (stack.Count > 0)
             {
                 KeyValuePair<string, int> cur = stack.Pop();
                 string dir = cur.Key;
-                if (progress != null && Environment.TickCount - last > 120) { last = Environment.TickCount; progress(dir); }
+                visited++;
+                if (progress != null && Environment.TickCount - last > 60) { last = Environment.TickCount; progress(dir, visited, found.Count); }
                 if (skipP.ContainsKey(Norm(dir))) continue;
                 if (File.Exists(System.IO.Path.Combine(dir, ".devsweepignore"))) continue;
 
@@ -285,9 +289,10 @@ namespace DevSweepCore
             return found;
         }
 
-        public static SizeInfo Measure(string path, string[] sensitive, string[] release, DateTime cutoffUtc)
+        public static SizeInfo Measure(string path, string[] sensitive, string[] release, DateTime cutoffUtc, Action<long> progress)
         {
             SizeInfo m = new SizeInfo();
+            int last = Environment.TickCount;
             string root = ToLong(path);
             Stack<string> stack = new Stack<string>();
             stack.Push(root);
@@ -304,6 +309,7 @@ namespace DevSweepCore
                         if (fi.LastWriteTimeUtc > cutoffUtc) continue;
                         m.Files++;
                         m.Bytes += ((FileInfo)fi).Length;
+                        if (progress != null && (m.Files & 127) == 0 && Environment.TickCount - last > 60) { last = Environment.TickCount; progress(m.Bytes); }
                         if (sensitive != null && m.Sensitive.Count < 25)
                             foreach (string p in sensitive)
                                 if (WildMatch(fi.Name, p)) { m.Sensitive.Add(fi.FullName.Substring(root.Length).TrimStart('\\')); break; }
@@ -323,9 +329,11 @@ namespace DevSweepCore
             if (r.FirstError == null) r.FirstError = e.Message;
         }
 
-        public static DeleteResult DeleteTree(string path, bool removeRoot, DateTime cutoffUtc)
+        public static DeleteResult DeleteTree(string path, bool removeRoot, DateTime cutoffUtc, Action<long> progress)
         {
             DeleteResult r = new DeleteResult();
+            r.Progress = progress;
+            r.Last = Environment.TickCount;
             string p = ToLong(path);
             try
             {
@@ -391,6 +399,7 @@ namespace DevSweepCore
                         File.SetAttributes(fi.FullName, FileAttributes.Normal);
                     File.Delete(fi.FullName);
                     r.Bytes += len; r.Files++;
+                    if (r.Progress != null && Environment.TickCount - r.Last > 60) { r.Last = Environment.TickCount; r.Progress(r.Bytes); }
                 }
                 catch (Exception e) { empty = false; Fail(r, e); }
             }
@@ -430,14 +439,14 @@ function Get-ConsoleWidth {
 }
 
 function Write-Status([string]$Text) {
-    if (-not $script:CanStatus) { return }
+    if (-not $script:CanStatus -or $script:Fancy) { return }
     $w = (Get-ConsoleWidth) - 1
     if ($Text.Length -gt $w) { $Text = $Text.Substring(0, 24) + '...' + $Text.Substring($Text.Length - ($w - 27)) }
     [Console]::Write("`r" + $Text.PadRight($w))
 }
 
 function Clear-Status {
-    if (-not $script:CanStatus) { return }
+    if (-not $script:CanStatus -or $script:Fancy) { return }
     $w = (Get-ConsoleWidth) - 1
     [Console]::Write("`r" + (' ' * $w) + "`r")
 }
@@ -458,7 +467,518 @@ function Format-Age($Days) {
     return ('{0:N1}y ago' -f ($Days / 365))
 }
 
-function Show-Banner {
+# --------------------------------------------------------------------------------------
+#  Rich terminal UI: 24-bit colour, animation and arrow-key menus. Used only when the
+#  console supports VT sequences and input is a real keyboard; otherwise plain output.
+# --------------------------------------------------------------------------------------
+$script:Fancy = $false
+$script:E = [string][char]27
+$script:Clock = [Diagnostics.Stopwatch]::StartNew()
+$script:G = @{
+    Ptr = [string][char]0x25BA; On = [string][char]0x25A0; Off = [string][char]0x25A1; Part = [string][char]0x25AA
+    Full = [string][char]0x2588; Light = [string][char]0x2591; Med = [string][char]0x2592; Dark = [string][char]0x2593
+    Dot = [string][char]0x25CF; Ring = [string][char]0x25CB; Up = [string][char]0x2191; Down = [string][char]0x2193
+    Right = [string][char]0x2192; Left = [string][char]0x2190; Line = [string][char]0x2500; Check = [string][char]0x221A
+    Arrow = [string][char]0x203A; Mid = [string][char]0x00B7; TriUp = [string][char]0x25B2; TriDown = [string][char]0x25BC
+}
+$script:S = @{
+    R = "$script:E[0m"; FgR = "$script:E[39m"; B = "$script:E[1m"; NB = "$script:E[22m"
+    Cyan = "$script:E[38;2;0;220;255m"; Violet = "$script:E[38;2;190;90;255m"; Yellow = "$script:E[38;2;255;214;10m"
+    Green = "$script:E[38;2;70;230;130m"; Red = "$script:E[38;2;255;95;95m"; Orange = "$script:E[38;2;255;170;60m"
+    White = "$script:E[38;2;240;240;250m"; Gray = "$script:E[38;2;165;165;180m"; Dim = "$script:E[38;2;105;105;125m"
+    SelBg = "$script:E[48;2;34;38;78m"
+}
+$script:AnsiRx = New-Object Text.RegularExpressions.Regex ("$([char]27)\[[0-9;?]*[A-Za-z]")
+$script:HeaderCache = @{}
+$script:BodyRow = 1
+$script:Act = @{ Title = ''; Start = 0; Last = -1000 }
+$script:Tips = @(
+    'Your source code, .git folders and .env files are never touched.',
+    'Put an empty .devsweepignore file in any folder to protect it.',
+    'Inside git repos, only folders listed in .gitignore are cleaned.',
+    'Release APK / AAB builds are never pre-selected.',
+    'Every deleted path is logged in %LOCALAPPDATA%\DevSweep\logs.',
+    'Symlinks and junctions are never followed.'
+)
+
+function Initialize-Fancy {
+    $script:Fancy = $false
+    if (-not $script:UseColor -or -not $script:CanStatus -or $script:Quiet -or $env:DEVSWEEP_PLAIN) { return }
+    try { $script:Fancy = [DevSweepCore.Engine]::EnableVirtualTerminal() } catch { $script:Fancy = $false }
+}
+
+function Get-ConsoleHeight {
+    try { return [Math]::Max(15, [Console]::WindowHeight) } catch { return 30 }
+}
+
+function Paint([string]$Text, [string]$Style) { return $script:S[$Style] + $Text + $script:S.FgR }
+function Bold([string]$Text, [string]$Style = 'White') { return $script:S.B + $script:S[$Style] + $Text + $script:S.FgR + $script:S.NB }
+function Get-Visible([string]$Text) { return $script:AnsiRx.Replace($Text, '') }
+
+function Limit-Line([string]$Line, [int]$Max) {
+    $out = New-Object Text.StringBuilder
+    $n = 0; $i = 0
+    while ($i -lt $Line.Length) {
+        if ($Line[$i] -eq [char]27) {
+            $m = $script:AnsiRx.Match($Line, $i)
+            if ($m.Success -and $m.Index -eq $i) { [void]$out.Append($m.Value); $i += $m.Length; continue }
+        }
+        if ($n -lt $Max) { [void]$out.Append($Line[$i]); $n++ }
+        $i++
+    }
+    return $out.ToString()
+}
+
+function Limit-Path([string]$P, [int]$Max) {
+    if ($Max -lt 12) { $Max = 12 }
+    if ($P.Length -le $Max) { return $P }
+    $keep = $Max - 3
+    $head = [int]($keep * 0.4)
+    return $P.Substring(0, $head) + '...' + $P.Substring($P.Length - ($keep - $head))
+}
+
+function Get-GradColor([double]$T, [double]$White = 0) {
+    if ($T -lt 0) { $T = 0 } elseif ($T -gt 1) { $T = 1 }
+    $r = 190 * $T; $g = 220 - 130 * $T; $b = 255.0
+    if ($White -gt 0) { $r += (255 - $r) * $White; $g += (255 - $g) * $White; $b += (255 - $b) * $White }
+    return "$script:E[38;2;$([int]$r);$([int]$g);$([int]$b)m"
+}
+
+function Get-Gradient([string]$Text, [double]$Glow = -100) {
+    $sb = New-Object Text.StringBuilder
+    $n = $Text.Length
+    for ($x = 0; $x -lt $n; $x++) {
+        $ch = $Text[$x]
+        if ($ch -eq ' ') { [void]$sb.Append(' '); continue }
+        $d = [Math]::Abs($x - $Glow)
+        $wh = 0; if ($d -lt 5) { $wh = (5 - $d) / 5 * 0.9 }
+        [void]$sb.Append((Get-GradColor ($x / [Math]::Max(1, $n - 1)) $wh)).Append($ch)
+    }
+    [void]$sb.Append($script:S.FgR)
+    return $sb.ToString()
+}
+
+function Get-Badges {
+    $e = $script:E
+    return "$e[48;2;255;214;10m$e[38;2;15;15;15m$e[1m Made By $script:Author $e[0m  $e[48;2;125;45;205m$e[38;2;255;255;255m$e[1m GitHub @$script:GitHubUser $e[0m"
+}
+
+function Get-HeaderLines([switch]$Compact, [double]$Glow = -100) {
+    $w = Get-ConsoleWidth; $h = Get-ConsoleHeight
+    if (-not $Compact -and $w -ge 74 -and $h -ge 30) {
+        $lines = @('')
+        foreach ($row in Get-BannerRows) { $lines += '  ' + (Get-Gradient $row $Glow) }
+        $lines += ''
+        $lines += '  ' + (Paint 'Safe & precise developer disk cleaner for Windows' 'White') + '   ' + (Paint "v$script:AppVersion" 'Dim')
+        $lines += '  ' + (Get-Badges) + '  ' + (Paint $script:RepoUrl 'Dim')
+        $lines += ''
+        return $lines
+    }
+    return @('', ('  ' + (Bold (Get-Gradient 'DEVSWEEP')) + '  ' + (Paint "v$script:AppVersion" 'Dim') + '   ' + (Get-Badges)),
+             ('  ' + (Paint ($script:G.Line * [Math]::Max(10, [Math]::Min(90, $w - 4))) 'Dim')), '')
+}
+
+function Get-Header([switch]$Compact) {
+    $key = '{0}|{1}|{2}' -f [bool]$Compact, (Get-ConsoleWidth), (Get-ConsoleHeight)
+    if (-not $script:HeaderCache.ContainsKey($key)) { $script:HeaderCache[$key] = @(Get-HeaderLines -Compact:$Compact) }
+    return $script:HeaderCache[$key]
+}
+
+# Draws a full screen: header at the very top, then the body. Lines never wrap.
+function Write-Frame {
+    param([string[]]$Body = @(), [switch]$Compact, [switch]$NoClip)
+    $e = $script:E
+    $w = Get-ConsoleWidth; $h = Get-ConsoleHeight
+    $head = @(Get-Header -Compact:$Compact)
+    $lines = @($head) + @($Body)
+    if (-not $NoClip -and $lines.Count -gt $h - 1) { $lines = $lines[0..($h - 2)] }
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append("$e[?25l")
+    if ($NoClip) { [void]$sb.Append("$e[2J$e[H") } else { [void]$sb.Append("$e[H") }
+    foreach ($l in $lines) {
+        $x = [string]$l
+        if ((Get-Visible $x).Length -gt $w - 1) { $x = Limit-Line $x ($w - 1) }
+        [void]$sb.Append($x).Append("$e[K$e[0m`n")
+    }
+    [void]$sb.Append("$e[J")
+    [Console]::Write($sb.ToString())
+    $script:BodyRow = $head.Count + 1
+}
+
+function Show-Intro {
+    $e = $script:E
+    [Console]::Write("$e[?25l$e[2J$e[H")
+    $w = Get-ConsoleWidth; $h = Get-ConsoleHeight
+    if ($env:DEVSWEEP_NO_ANIM -or $w -lt 74 -or $h -lt 30) { Write-Frame @(); return }
+    $rows = @(Get-BannerRows)
+    # reveal the logo row by row
+    [Console]::Write("`n")
+    foreach ($row in $rows) { [Console]::Write('  ' + (Get-Gradient $row) + "`n"); Start-Sleep -Milliseconds 28 }
+    # then a shine sweeps across it
+    $sb = New-Object Text.StringBuilder
+    $width = $rows[0].Length
+    for ($glow = -6; $glow -le $width + 6; $glow += 5) {
+        [void]$sb.Clear()
+        [void]$sb.Append("$e[2;1H")
+        foreach ($row in $rows) { [void]$sb.Append('  ').Append((Get-Gradient $row $glow)).Append("$e[K`n") }
+        [Console]::Write($sb.ToString())
+        Start-Sleep -Milliseconds 22
+    }
+    Write-Frame @()
+}
+
+function Get-Bar([double]$Frac, [int]$Width, [int]$Tick) {
+    $G = $script:G
+    $sb = New-Object Text.StringBuilder
+    if ($Frac -lt 0) {
+        # indeterminate: a glowing block slides back and forth
+        $glyphs = @($G.Light, $G.Med, $G.Dark, $G.Full, $G.Full, $G.Full, $G.Full, $G.Full, $G.Full, $G.Dark, $G.Med, $G.Light)
+        $band = $glyphs.Count
+        $span = [Math]::Max(1, $Width - $band)
+        $p = $Tick % (2 * $span); if ($p -gt $span) { $p = 2 * $span - $p }
+        for ($x = 0; $x -lt $Width; $x++) {
+            $k = $x - $p
+            if ($k -ge 0 -and $k -lt $band) { [void]$sb.Append((Get-GradColor ($x / $Width))).Append($glyphs[$k]) }
+            else { [void]$sb.Append($script:S.Dim).Append($G.Light) }
+        }
+    }
+    else {
+        # determinate: gradient fill with a moving shine
+        if ($Frac -gt 1) { $Frac = 1 }
+        $filled = [int][Math]::Round($Frac * $Width)
+        $glow = ($Tick % ($Width + 14)) - 7
+        for ($x = 0; $x -lt $Width; $x++) {
+            if ($x -lt $filled) {
+                $d = [Math]::Abs($x - $glow); $wh = 0; if ($d -lt 4) { $wh = (4 - $d) / 4 * 0.75 }
+                [void]$sb.Append((Get-GradColor ($x / $Width) $wh)).Append($G.Full)
+            }
+            else { [void]$sb.Append($script:S.Dim).Append($G.Light) }
+        }
+    }
+    [void]$sb.Append($script:S.FgR)
+    return $sb.ToString()
+}
+
+function Start-Activity([string]$Title) {
+    $script:Act.Title = $Title
+    $script:Act.Start = $script:Clock.ElapsedMilliseconds
+    $script:Act.Last = -1000
+    if ($script:Fancy) { Write-Frame @() }
+}
+
+# One animated status block under the header. Cheap to call often (self-throttled).
+function Update-Activity {
+    param([string]$Detail = '', [string[]]$Stats = @(), [double]$Frac = -1, [switch]$Force)
+    if (-not $script:Fancy) {
+        $t = '  ' + $script:Act.Title
+        if ($Stats) { $t += '   ' + (Get-Visible ($Stats -join '   ')) }
+        if ($Detail) { $t += '   ' + $Detail }
+        Write-Status $t
+        return
+    }
+    $now = $script:Clock.ElapsedMilliseconds
+    if (-not $Force -and ($now - $script:Act.Last) -lt 45) { return }
+    $script:Act.Last = $now
+    $G = $script:G; $e = $script:E
+    $tick = [int]($now / 55)
+    $w = Get-ConsoleWidth
+    $barW = [Math]::Max(20, [Math]::Min(56, $w - 14))
+    $frames = @(($G.Dot + $G.Ring + $G.Ring), ($G.Ring + $G.Dot + $G.Ring), ($G.Ring + $G.Ring + $G.Dot), ($G.Ring + $G.Dot + $G.Ring))
+    $spin = $frames[[int]($now / 160) % 4]
+    $lines = New-Object Collections.Generic.List[string]
+    $lines.Add('')
+    $lines.Add('  ' + (Paint $spin 'Cyan') + '  ' + (Bold $script:Act.Title) + '   ' + (Paint ('{0:N1}s' -f (($now - $script:Act.Start) / 1000)) 'Dim'))
+    $lines.Add('')
+    $pct = ''; if ($Frac -ge 0) { $pct = '  ' + (Bold ('{0,3:N0}%' -f ([Math]::Min(1, $Frac) * 100))) }
+    $lines.Add('  ' + (Get-Bar $Frac $barW $tick) + $pct)
+    $lines.Add('')
+    foreach ($s in $Stats) { $lines.Add('  ' + $s) }
+    if ($Detail) { $lines.Add('  ' + (Paint ($G.Arrow + ' ' + (Limit-Path $Detail ($w - 8))) 'Gray')) } else { $lines.Add('') }
+    $lines.Add('')
+    $lines.Add('  ' + (Paint ('Tip: ' + $script:Tips[[int]($now / 4500) % $script:Tips.Count]) 'Dim'))
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append("$e[?25l$e[$($script:BodyRow);1H")
+    foreach ($l in $lines) {
+        $x = $l
+        if ((Get-Visible $x).Length -gt $w - 1) { $x = Limit-Line $x ($w - 1) }
+        [void]$sb.Append($x).Append("$e[K$e[0m`n")
+    }
+    [void]$sb.Append("$e[J")
+    [Console]::Write($sb.ToString())
+}
+
+function Get-KeyHints([object[]]$Pairs) {
+    $parts = foreach ($p in $Pairs) { (Paint $p[0] 'Cyan') + ' ' + (Paint $p[1] 'Dim') }
+    return '  ' + ($parts -join '    ')
+}
+
+function Read-Key { return [Console]::ReadKey($true) }
+
+# Arrow-key menu. Returns the chosen index, or -1 for Esc / q.
+function Select-Option {
+    param([string]$Title, [string[]]$Intro = @(), [object[]]$Options, [int]$Default = 0)
+    $G = $script:G; $e = $script:E
+    $i = [Math]::Max(0, [Math]::Min($Default, $Options.Count - 1))
+    while ($true) {
+        $body = New-Object Collections.Generic.List[string]
+        foreach ($l in $Intro) { $body.Add($l) }
+        $body.Add('')
+        $body.Add('  ' + (Bold $Title))
+        $body.Add('')
+        for ($k = 0; $k -lt $Options.Count; $k++) {
+            $o = $Options[$k]
+            $label = '{0,-34}' -f $o.Label
+            $right = '{0,10}' -f $o.Right
+            if ($k -eq $i) {
+                $body.Add($script:S.SelBg + ' ' + (Paint $G.Ptr 'Cyan') + '  ' + (Bold $label) + (Paint $right 'Yellow') + '   ' + (Paint $o.Hint 'Gray') + "$e[K")
+            }
+            else {
+                $body.Add('    ' + (Paint $label 'Gray') + (Paint $right 'Dim'))
+            }
+        }
+        $body.Add('')
+        $body.Add((Get-KeyHints @(@("$($G.Up)$($G.Down)", 'move'), @('Enter', 'select'), @('Esc', 'back'))))
+        Write-Frame $body
+        $key = Read-Key
+        $name = $key.Key.ToString()
+        if ($name -eq 'UpArrow' -or $name -eq 'K') { $i = ($i - 1 + $Options.Count) % $Options.Count; continue }
+        if ($name -eq 'DownArrow' -or $name -eq 'J' -or $name -eq 'Tab') { $i = ($i + 1) % $Options.Count; continue }
+        if ($name -eq 'Home') { $i = 0; continue }
+        if ($name -eq 'End') { $i = $Options.Count - 1; continue }
+        if ($name -eq 'Enter') { return $i }
+        if ($name -eq 'Escape' -or $name -eq 'Q') { return -1 }
+        $c = [string]$key.KeyChar
+        if ($c -match '^[1-9]$' -and [int]$c -le $Options.Count) { return ([int]$c - 1) }
+    }
+}
+
+function Get-Mark($Items) {
+    $all = @($Items).Count
+    $sel = @($Items | Where-Object { $_.Selected }).Count
+    if ($sel -eq 0) { return (Paint $script:G.Off 'Dim') }
+    if ($sel -eq $all) { return (Paint $script:G.On 'Green') }
+    return (Paint $script:G.Part 'Yellow')
+}
+
+function Get-SelectionLine($Groups) {
+    $sel = @($Groups | ForEach-Object { $_.Items } | Where-Object { $_.Selected })
+    $bytes = [long](($sel | Measure-Object Bytes -Sum).Sum)
+    $np = @($sel | Where-Object { $_.Kind -eq 'project' }).Count
+    $nc = @($sel | Where-Object { $_.Kind -eq 'cache' }).Count
+    $m = $script:G.Mid
+    return '  ' + (Paint 'Selected ' 'Gray') + (Bold (Format-Size $bytes) 'Green') + (Paint "   $m   $np project folder(s)   $m   $nc cache(s)" 'Gray')
+}
+
+# Checklist: groups first, then (right arrow) the single folders inside a group.
+function Invoke-Picker($Groups) {
+    $G = $script:G; $e = $script:E
+    $level = 0; $gi = 0; $ii = 0; $top0 = 0; $top1 = 0
+    while ($true) {
+        $w = Get-ConsoleWidth; $h = Get-ConsoleHeight
+        $view = [Math]::Max(4, $h - @(Get-Header).Count - 9)
+        $body = New-Object Collections.Generic.List[string]
+        $body.Add('')
+        if ($level -eq 0) {
+            $body.Add('  ' + (Bold 'Choose what to clean') + '   ' + (Paint "Space ticks a group  $($G.Mid)  $($G.Right) opens it to pick single folders" 'Dim'))
+            $body.Add('')
+            $rows = New-Object Collections.Generic.List[object]
+            $section = ''
+            for ($k = 0; $k -lt $Groups.Count; $k++) {
+                if ($Groups[$k].Section -ne $section) {
+                    $section = $Groups[$k].Section
+                    if ($section -eq 'project') { $rows.Add(@{ G = -1; T = 'PROJECT FOLDERS' }) } else { $rows.Add(@{ G = -1; T = 'GLOBAL CACHES' }) }
+                }
+                $rows.Add(@{ G = $k; T = '' })
+            }
+            $cur = 0
+            for ($r = 0; $r -lt $rows.Count; $r++) { if ($rows[$r].G -eq $gi) { $cur = $r } }
+            if ($cur -lt $top0) { $top0 = $cur }
+            if ($cur -ge $top0 + $view) { $top0 = $cur - $view + 1 }
+            if ($top0 -gt 0 -and $cur -eq $top0 -and $rows[$cur - 1].G -eq -1) { $top0-- }
+            $end = [Math]::Min($rows.Count, $top0 + $view)
+            if ($top0 -gt 0) { $body.Add('     ' + (Paint "$($G.TriUp) more" 'Dim')) }
+            for ($r = $top0; $r -lt $end; $r++) {
+                $row = $rows[$r]
+                if ($row.G -lt 0) { $body.Add('  ' + (Paint $row.T 'Violet')); continue }
+                $grp = $Groups[$row.G]
+                $label = $grp.Label; if ($label.Length -gt 48) { $label = $label.Substring(0, 47) + '.' }
+                $count = '            '
+                if ($grp.Section -eq 'project') { $count = ('{0,4} folder' -f $grp.Items.Count); if ($grp.Items.Count -ne 1) { $count += 's' } else { $count += ' ' } }
+                $note = ''
+                $flagged = @($grp.Items | Where-Object { $_.Flag -and -not $_.Selected }).Count
+                if ($grp.Caution) { $note = '! ' + $grp.Caution } elseif ($flagged) { $note = "! $flagged with release builds" }
+                $sizeStyle = 'Cyan'; if ($grp.Bytes -ge 1GB) { $sizeStyle = 'Yellow' }
+                $core = (Get-Mark $grp.Items) + '  ' + (Paint ('{0,-48}' -f $label) 'White') + (Paint $count 'Dim') + '  ' + (Paint ('{0,10}' -f (Format-Size $grp.Bytes)) $sizeStyle) + '  ' + (Paint $note 'Orange')
+                if ($row.G -eq $gi) { $body.Add($script:S.SelBg + ' ' + (Paint $G.Ptr 'Cyan') + ' ' + $core + "$e[K") } else { $body.Add('   ' + $core) }
+            }
+            if ($end -lt $rows.Count) { $body.Add('     ' + (Paint "$($G.TriDown) more" 'Dim')) }
+            $body.Add('')
+            $body.Add((Get-SelectionLine $Groups))
+            $body.Add('')
+            $body.Add((Get-KeyHints @(@("$($G.Up)$($G.Down)", 'move'), @('Space', 'tick'), @($G.Right, 'folders'), @('A/N', 'all/none'), @('Enter', 'done'), @('Esc', 'back'))))
+        }
+        else {
+            $grp = $Groups[$gi]
+            $items = $grp.Items
+            $body.Add('  ' + (Bold $grp.Label) + '   ' + (Paint "Space ticks a folder  $($G.Mid)  $($G.Left) back to groups" 'Dim'))
+            $body.Add('')
+            if ($ii -lt $top1) { $top1 = $ii }
+            if ($ii -ge $top1 + $view) { $top1 = $ii - $view + 1 }
+            $end = [Math]::Min($items.Count, $top1 + $view)
+            if ($top1 -gt 0) { $body.Add('     ' + (Paint "$($G.TriUp) more" 'Dim')) }
+            for ($k = $top1; $k -lt $end; $k++) {
+                $it = $items[$k]
+                $mark = Paint $G.Off 'Dim'; if ($it.Selected) { $mark = Paint $G.On 'Green' }
+                $age = ''; if ($it.Kind -eq 'project') { $age = Format-Age $it.AgeDays }
+                $flag = ''; if ($it.Flag) { $flag = '  ' + (Paint ('! ' + $it.Flag) 'Orange') }
+                $pathRoom = [Math]::Max(20, $w - 40 - (Get-Visible $flag).Length)
+                $more = ''; if ($it.Kind -eq 'cache' -and @($it.Paths).Count -gt 1) { $more = Paint " (+$(@($it.Paths).Count - 1) more)" 'Dim' }
+                $core = $mark + '  ' + (Paint ('{0,10}' -f (Format-Size $it.Bytes)) 'Yellow') + '  ' + (Paint ('{0,-9}' -f $age) 'Dim') + '  ' + (Paint (Limit-Path $it.Path $pathRoom) 'White') + $more + $flag
+                if ($k -eq $ii) { $body.Add($script:S.SelBg + ' ' + (Paint $G.Ptr 'Cyan') + ' ' + $core + "$e[K") } else { $body.Add('   ' + $core) }
+            }
+            if ($end -lt $items.Count) { $body.Add('     ' + (Paint "$($G.TriDown) more" 'Dim')) }
+            $body.Add('')
+            $body.Add((Get-SelectionLine $Groups))
+            $body.Add('')
+            $body.Add((Get-KeyHints @(@("$($G.Up)$($G.Down)", 'move'), @('Space', 'tick'), @('A/N', 'all/none'), @($G.Left, 'back'))))
+        }
+        Write-Frame $body
+        $key = (Read-Key).Key.ToString()
+        if ($level -eq 0) {
+            $n = $Groups.Count
+            if ($key -eq 'UpArrow' -or $key -eq 'K') { if ($gi -gt 0) { $gi-- } }
+            elseif ($key -eq 'DownArrow' -or $key -eq 'J') { if ($gi -lt $n - 1) { $gi++ } }
+            elseif ($key -eq 'PageUp') { $gi = [Math]::Max(0, $gi - $view) }
+            elseif ($key -eq 'PageDown') { $gi = [Math]::Min($n - 1, $gi + $view) }
+            elseif ($key -eq 'Home') { $gi = 0 }
+            elseif ($key -eq 'End') { $gi = $n - 1 }
+            elseif ($key -eq 'Spacebar') {
+                $on = @($Groups[$gi].Items | Where-Object { -not $_.Selected }).Count -gt 0
+                foreach ($it in $Groups[$gi].Items) { $it.Selected = $on }
+            }
+            elseif ($key -eq 'RightArrow' -or $key -eq 'O') { $level = 1; $ii = 0; $top1 = 0 }
+            elseif ($key -eq 'A') { foreach ($grp in $Groups) { foreach ($it in $grp.Items) { $it.Selected = $true } } }
+            elseif ($key -eq 'N') { foreach ($grp in $Groups) { foreach ($it in $grp.Items) { $it.Selected = $false } } }
+            elseif ($key -eq 'Enter') { return $true }
+            elseif ($key -eq 'Escape' -or $key -eq 'Q') { return $false }
+        }
+        else {
+            $n = $Groups[$gi].Items.Count
+            if ($key -eq 'UpArrow' -or $key -eq 'K') { if ($ii -gt 0) { $ii-- } }
+            elseif ($key -eq 'DownArrow' -or $key -eq 'J') { if ($ii -lt $n - 1) { $ii++ } }
+            elseif ($key -eq 'PageUp') { $ii = [Math]::Max(0, $ii - $view) }
+            elseif ($key -eq 'PageDown') { $ii = [Math]::Min($n - 1, $ii + $view) }
+            elseif ($key -eq 'Home') { $ii = 0 }
+            elseif ($key -eq 'End') { $ii = $n - 1 }
+            elseif ($key -eq 'Spacebar') { $it = $Groups[$gi].Items[$ii]; $it.Selected = -not $it.Selected; if ($ii -lt $n - 1) { $ii++ } }
+            elseif ($key -eq 'A') { foreach ($it in $Groups[$gi].Items) { $it.Selected = $true } }
+            elseif ($key -eq 'N') { foreach ($it in $Groups[$gi].Items) { $it.Selected = $false } }
+            elseif ($key -in @('LeftArrow', 'Backspace', 'Escape', 'Enter', 'Q')) { $level = 0 }
+        }
+    }
+}
+
+function Get-DriveOf($Item) {
+    $root = ''
+    try { $root = [IO.Path]::GetPathRoot([string]$Item.Path) } catch { }
+    if (-not $root) { return 'Other' }
+    return $root.TrimEnd('\')
+}
+
+function Show-ProtectedPage($Skipped) {
+    Write-Frame @() -NoClip
+    Show-Skipped $Skipped 1000
+    W ''
+    W '  Press any key to go back' DarkGray
+    [void](Read-Key)
+}
+
+function Confirm-Clean($Groups) {
+    $G = $script:G
+    while ($true) {
+        $sel = @($Groups | ForEach-Object { $_.Items } | Where-Object { $_.Selected })
+        if (-not $sel) {
+            $c = Select-Option 'Nothing is selected yet.' @() @(
+                @{ Label = 'Choose items'; Right = ''; Hint = 'open the checklist' },
+                @{ Label = 'Back to menu'; Right = ''; Hint = '' })
+            if ($c -eq 0) { [void](Invoke-Picker $Groups); continue }
+            return 'back'
+        }
+        $proj = @($sel | Where-Object { $_.Kind -eq 'project' })
+        $cache = @($sel | Where-Object { $_.Kind -eq 'cache' })
+        $pb = [long](($proj | Measure-Object Bytes -Sum).Sum)
+        $cb = [long](($cache | Measure-Object Bytes -Sum).Sum)
+        $intro = @(
+            '',
+            ('  ' + (Bold 'Ready to clean')),
+            '',
+            ('     ' + (Paint ('{0,5}' -f $proj.Count) 'White') + (Paint '  project folders   ' 'Gray') + (Paint ('{0,10}' -f (Format-Size $pb)) 'Yellow')),
+            ('     ' + (Paint ('{0,5}' -f $cache.Count) 'White') + (Paint '  caches            ' 'Gray') + (Paint ('{0,10}' -f (Format-Size $cb)) 'Yellow')),
+            ('     ' + (Paint ($G.Line * 36) 'Dim')),
+            ('     ' + (Bold '       Total        ') + (Bold ('{0,10}' -f (Format-Size ($pb + $cb))) 'Green')),
+            '',
+            ('  ' + (Paint 'Everything here is rebuilt by your tools or re-downloaded when needed.' 'Gray')),
+            ('  ' + (Paint 'Source code, git history and private files are never touched.' 'Gray'))
+        )
+        $c = Select-Option 'Start cleaning?' $intro @(
+            @{ Label = 'Yes, clean it now'; Right = (Format-Size ($pb + $cb)); Hint = 'permanently deletes what is listed above' },
+            @{ Label = 'Adjust selection'; Right = ''; Hint = 'open the checklist' },
+            @{ Label = 'Back to menu'; Right = ''; Hint = '' })
+        if ($c -eq 0) { return 'yes' }
+        if ($c -eq 1) { [void](Invoke-Picker $Groups); continue }
+        return 'back'
+    }
+}
+
+# Where to look. Returns @{ Paths; Projects; Caches } or $null to quit.
+function Select-ScanScope {
+    $intro = @(
+        '',
+        ('  ' + (Paint 'DevSweep finds build output, dependencies and caches your tools can recreate,' 'Gray')),
+        ('  ' + (Paint 'shows you what it found, and never touches your code or private files.' 'Gray'))
+    )
+    while ($true) {
+        $c = Select-Option 'What should DevSweep scan?' $intro @(
+            @{ Label = 'Everything'; Right = ''; Hint = 'all drives + global caches  (recommended)' },
+            @{ Label = 'One drive'; Right = ''; Hint = 'pick C:, D: ...' },
+            @{ Label = 'A specific folder'; Right = ''; Hint = 'e.g. D:\Projects' },
+            @{ Label = 'Only global caches'; Right = ''; Hint = 'npm, Gradle, pub, NuGet, VS Code ...' })
+        if ($c -lt 0) { return $null }
+        if ($c -eq 0) { return @{ Paths = @(); Projects = $true; Caches = $true } }
+        if ($c -eq 3) { return @{ Paths = @(); Projects = $false; Caches = $true } }
+        if ($c -eq 1) {
+            $drives = @()
+            foreach ($d in [IO.DriveInfo]::GetDrives()) { try { if ($d.DriveType -eq 'Fixed' -and $d.IsReady) { $drives += $d } } catch { } }
+            $opts = @(foreach ($d in $drives) {
+                $label = $d.Name.TrimEnd('\'); if ($d.VolumeLabel) { $label += "  $($d.VolumeLabel)" }
+                @{ Label = $label; Right = (Format-Size $d.AvailableFreeSpace); Hint = ('free of {0}' -f (Format-Size $d.TotalSize)) }
+            })
+            $k = Select-Option 'Which drive?' $intro $opts
+            if ($k -lt 0) { continue }
+            # global caches live on the Windows drive, so include them when that drive is picked
+            $sys = ($drives[$k].Name.TrimEnd('\') -ieq $env:SystemDrive)
+            return @{ Paths = @($drives[$k].RootDirectory.FullName); Projects = $true; Caches = $sys }
+        }
+        if ($c -eq 2) {
+            $msg = ''
+            while ($true) {
+                $body = @($intro) + @('', ('  ' + (Bold 'Type or paste a folder path, then press Enter')), ('  ' + (Paint 'Leave it empty to go back.' 'Dim')), '')
+                if ($msg) { $body += '  ' + (Paint $msg 'Red'); $body += '' }
+                Write-Frame $body
+                [Console]::Write("  $($script:S.Cyan)$($script:G.Ptr)$($script:S.FgR) $script:E[?25h")
+                $p = [Console]::ReadLine()
+                [Console]::Write("$script:E[?25l")
+                if ($null -eq $p -or -not $p.Trim()) { break }
+                $p = $p.Trim().Trim('"')
+                if (Test-Path -LiteralPath $p -PathType Container) { return @{ Paths = @($p); Projects = $true; Caches = $false } }
+                $msg = "Folder not found: $p"
+            }
+        }
+    }
+}
+
+function Get-BannerRows {
+    if ($script:BannerRows) { return $script:BannerRows }
     $letters = @{
         D = @('######] ', '##[==##]', '##|  ##|', '##|  ##|', '######[}', '{=====} ')
         E = @('#######]', '##[====}', '#####]  ', '##[==}  ', '#######]', '{======}')
@@ -474,7 +994,12 @@ function Show-Banner {
         $line.Replace('#', [string][char]0x2588).Replace('=', [string][char]0x2550).Replace('|', [string][char]0x2551).
               Replace('[', [string][char]0x2554).Replace(']', [string][char]0x2557).Replace('{', [string][char]0x255A).Replace('}', [string][char]0x255D)
     }
+    $script:BannerRows = @($rows)
+    return $script:BannerRows
+}
 
+function Show-Banner {
+    $rows = Get-BannerRows
     W ''
     $vt = $false
     if ($script:UseColor -and $script:CanStatus) {
@@ -790,7 +1315,7 @@ function Test-GitSafety($Items) {
     $probe = 'devsweep-probe.tmp'
     foreach ($root in @($byRepo.Keys)) {
         $list = $byRepo[$root]
-        Write-Status ("  Checking git status   " + $root)
+        Update-Activity -Detail $root -Stats @((Paint 'Asking git which folders are ignored and untracked ...' 'Gray'))
         $prefixLen = $root.TrimEnd('\').Length
         foreach ($it in $list) { $it.Rel = $it.Path.Substring($prefixLen).TrimStart('\').Replace('\', '/') }
 
@@ -870,12 +1395,22 @@ function Find-ProjectArtifacts([string[]]$Roots, [string[]]$ExcludePaths) {
         $o
     }
     $engineRules = [DevSweepCore.Rule[]]@($engineRules)
-    $progress = [Action[string]] { param($d) Write-Status ('  Scanning   ' + $d) }
+    $script:DirsBase = 0; $script:FoundBase = 0; $script:ScanDirs = 0
+    $progress = [Action[string, int, int]] {
+        param($d, $dirs, $found)
+        $script:ScanDirs = $script:DirsBase + $dirs
+        Update-Activity -Detail $d -Stats @(
+            ((Paint 'Folders checked  ' 'Gray') + (Bold ('{0,9:N0}' -f $script:ScanDirs)) + (Paint '      Cleanable found  ' 'Gray') + (Bold ('{0:N0}' -f ($script:FoundBase + $found)) 'Green')))
+    }
 
     $seen = @{}
     $items = New-Object System.Collections.Generic.List[object]
+    Start-Activity 'Scanning for project folders'
     foreach ($root in $Roots) {
+        Update-Activity -Detail $root -Force
         $found = [DevSweepCore.Engine]::Scan($root, $engineRules, [string[]]$script:SkipNames, [string[]]$ExcludePaths, 40, $progress)
+        $script:DirsBase = $script:ScanDirs
+        $script:FoundBase += $found.Count
         foreach ($c in $found) {
             if ($seen.ContainsKey($c.Path)) { continue }
             $seen[$c.Path] = $true
@@ -906,14 +1441,25 @@ function Find-ProjectArtifacts([string[]]$Roots, [string[]]$ExcludePaths) {
 
     $todo = @($items | Where-Object { -not $_.Skip })
     $n = 0
+    $script:MeasureDone = [long]0
+    Start-Activity 'Measuring what can be freed'
     foreach ($it in $todo) {
         $n++
-        Write-Status ("  Measuring {0}/{1}   {2}" -f $n, $todo.Count, $it.Path)
+        $script:MeasureLabel = '{0} / {1}' -f $n, $todo.Count
+        $script:MeasurePath = $it.Path
+        $script:MeasureFrac = ($n - 1) / [Math]::Max(1, $todo.Count)
+        $onBytes = [Action[long]] {
+            param($b)
+            Update-Activity -Detail $script:MeasurePath -Frac $script:MeasureFrac -Stats @(
+                ((Paint 'Folder  ' 'Gray') + (Bold ('{0,-12}' -f $script:MeasureLabel)) + (Paint '   Found so far  ' 'Gray') + (Bold (Format-Size ($script:MeasureDone + $b)) 'Green')))
+        }
+        $onBytes.Invoke(0)
         $checkPrivate = $it.KindOf -ne 'deps'
         $sens = $null; $rel = $null
         if ($checkPrivate) { $sens = [string[]]$script:SensitivePatterns; $rel = [string[]]$script:ReleasePatterns }
-        $m = [DevSweepCore.Engine]::Measure($it.Path, $sens, $rel, [DateTime]::MaxValue)
+        $m = [DevSweepCore.Engine]::Measure($it.Path, $sens, $rel, [DateTime]::MaxValue, $onBytes)
         $it.Bytes = $m.Bytes; $it.Files = $m.Files
+        $script:MeasureDone += $m.Bytes
         foreach ($s in $m.Sensitive) {
             if (-not (Test-HasOriginal $it.Project $s)) { Set-Skip $it "contains a private file: $s"; break }
         }
@@ -955,9 +1501,21 @@ function Resolve-CachePaths([string[]]$Paths) {
 
 function Find-GlobalCaches {
     $items = New-Object System.Collections.Generic.List[object]
-    foreach ($def in Get-CacheDefs) {
+    $defs = @(Get-CacheDefs)
+    $idx = 0
+    $script:CacheFound = [long]0
+    Start-Activity 'Checking global caches'
+    foreach ($def in $defs) {
+        $idx++
+        $script:CacheLabel = $def.Label
+        $script:CacheFrac = ($idx - 1) / $defs.Count
+        $onBytes = [Action[long]] {
+            param($b)
+            Update-Activity -Detail $script:CacheLabel -Frac $script:CacheFrac -Stats @(
+                ((Paint 'Cache found so far  ' 'Gray') + (Bold (Format-Size ($script:CacheFound + $b)) 'Green')))
+        }
+        $onBytes.Invoke(0)
         if ($def.Tool -and -not (Get-Command $def.Tool -ErrorAction SilentlyContinue)) { continue }
-        Write-Status ('  Measuring cache   ' + $def.Label)
         $paths = @(Resolve-CachePaths $def.Paths | Where-Object { Test-SafeCachePath $_ })
         $bytes = [long]0; $files = [long]0
         $cutoff = [DateTime]::MaxValue
@@ -970,11 +1528,13 @@ function Find-GlobalCaches {
         else {
             if (-not $paths) { continue }
             foreach ($p in $paths) {
-                $m = [DevSweepCore.Engine]::Measure($p, $null, $null, $cutoff)
+                $base = $bytes
+                $m = [DevSweepCore.Engine]::Measure($p, $null, $null, $cutoff, $onBytes)
                 $bytes += $m.Bytes; $files += $m.Files
             }
             if ($bytes -lt 1MB) { continue }
         }
+        $script:CacheFound += $bytes
         $items.Add([pscustomobject]@{
             Kind = 'cache'; Group = $def.Label; RuleId = $def.Id; Path = ($(if ($paths) { $paths[0] } else { $def.Label })); Project = ''
             Rel = ''; Bytes = $bytes; Files = $files; LastActive = $null; AgeDays = $null
@@ -999,7 +1559,7 @@ function Show-Insights {
     $rows = @()
     foreach ($c in $checks) {
         if (-not (Test-Path -LiteralPath $c[1])) { continue }
-        $m = [DevSweepCore.Engine]::Measure($c[1], $null, $null, [DateTime]::MaxValue)
+        $m = [DevSweepCore.Engine]::Measure($c[1], $null, $null, [DateTime]::MaxValue, $null)
         if ($m.Bytes -ge 1GB) { $rows += , @($c[0], $m.Bytes, $c[2]) }
     }
     foreach ($v in @(Get-ChildItem -Path "$L\Packages\*\LocalState\ext4.vhdx" -Force -ErrorAction SilentlyContinue)) {
@@ -1221,13 +1781,26 @@ function Invoke-Clean($Selected) {
     $log.Add("$script:AppName $script:AppVersion  $(Get-Date -Format s)")
 
     $n = 0
+    $script:CleanTotal = [long](($Selected | Measure-Object Bytes -Sum).Sum)
+    $script:CleanDone = [long]0
+    $script:CleanCount = $Selected.Count
+    Start-Activity 'Cleaning'
+    $onBytes = [Action[long]] {
+        param($b)
+        $sofar = $script:CleanDone + $b
+        Update-Activity -Detail $script:CleanPath -Frac ($sofar / [Math]::Max(1, $script:CleanTotal)) -Stats @(
+            ((Paint 'Freed  ' 'Gray') + (Bold (Format-Size $sofar) 'Green') + (Paint (' of ' + (Format-Size $script:CleanTotal)) 'Gray') +
+             (Paint '      Item  ' 'Gray') + (Bold ('{0} / {1}' -f $script:CleanIndex, $script:CleanCount))))
+    }
     foreach ($it in $Selected) {
         $n++
-        Write-Status ("  Cleaning {0}/{1}   {2}" -f $n, $Selected.Count, $it.Path)
+        $script:CleanIndex = $n
+        $script:CleanPath = $it.Path
+        $onBytes.Invoke(0)
         if ($it.Kind -eq 'project') {
             $why = Test-StillSafe $it $ruleById
             if ($why) { $it.Error = "skipped: $why"; $log.Add("SKIP  $($it.Path)  ($why)"); continue }
-            $r = [DevSweepCore.Engine]::DeleteTree($it.Path, $true, [DateTime]::MaxValue)
+            $r = [DevSweepCore.Engine]::DeleteTree($it.Path, $true, [DateTime]::MaxValue, $onBytes)
             $it.Freed = $r.Bytes; $it.Errors = $r.Errors; $it.Error = $r.FirstError
         }
         elseif ($it.Run) {
@@ -1236,7 +1809,7 @@ function Invoke-Clean($Selected) {
             if ($it.RuleId -eq 'docker') { $after = [Math]::Max(0, (Get-DockerBuildCacheBytes)) }
             else {
                 $after = [long]0
-                foreach ($p in $it.Paths) { $after += ([DevSweepCore.Engine]::Measure($p, $null, $null, [DateTime]::MaxValue)).Bytes }
+                foreach ($p in $it.Paths) { $after += ([DevSweepCore.Engine]::Measure($p, $null, $null, [DateTime]::MaxValue, $null)).Bytes }
             }
             $it.Freed = [Math]::Max(0, $before - $after)
         }
@@ -1245,15 +1818,19 @@ function Invoke-Clean($Selected) {
             if ($it.AgeCutoff -gt 0) { $cutoff = (Get-Date).ToUniversalTime().AddDays(-$it.AgeCutoff) }
             foreach ($p in $it.Paths) {
                 if (-not (Test-SafeCachePath $p)) { continue }
-                $r = [DevSweepCore.Engine]::DeleteTree($p, $false, $cutoff)
+                $script:CleanPath = $p
+                $r = [DevSweepCore.Engine]::DeleteTree($p, $false, $cutoff, $onBytes)
+                $script:CleanDone += $r.Bytes
                 $it.Freed += $r.Bytes; $it.Errors += $r.Errors
                 if ($r.FirstError -and -not $it.Error) { $it.Error = $r.FirstError }
             }
         }
+        if ($it.Kind -ne 'cache' -or $it.Run) { $script:CleanDone += $it.Freed }
         $status = 'OK   '
         if ($it.Errors) { $status = 'PART ' }
         $log.Add(("{0} {1,12}  {2}{3}" -f $status, $it.Freed, $it.Path, $(if ($it.Error) { "  ($($it.Error))" } else { '' })))
     }
+    $onBytes.Invoke(0)
     Clear-Status
     try { [IO.File]::WriteAllLines($logFile, $log) } catch { $logFile = '' }
     return $logFile
@@ -1262,7 +1839,9 @@ function Invoke-Clean($Selected) {
 function Show-Results($Selected, $FreeBefore, [string]$LogFile) {
     $freed = [long](($Selected | Measure-Object Freed -Sum).Sum)
     W ''
-    W '  DONE' Green
+    W ("  $([char]0x221A) ") Green -NoNewline
+    W 'All done!' White
+    W ''
     foreach ($g in ($Selected | Group-Object Group | Sort-Object { ($_.Group | Measure-Object Freed -Sum).Sum } -Descending)) {
         $b = [long](($g.Group | Measure-Object Freed -Sum).Sum)
         W ('    {0,-52}' -f $g.Name) Gray -NoNewline
@@ -1285,6 +1864,62 @@ function Show-Results($Selected, $FreeBefore, [string]$LogFile) {
     }
     if ($skipped.Count) { W ("  {0} item(s) changed since the scan and were left alone." -f $skipped.Count) Yellow }
     if ($LogFile) { W "  Log: $LogFile" DarkGray }
+}
+
+# After a scan: an easy menu - clean everything recommended, one drive, or choose.
+# Returns $true when the user confirmed cleaning (selection is in the items' Selected flag).
+function Invoke-FancyResults($Groups, $Skipped, [double]$Seconds) {
+    $G = $script:G
+    $all = @($Groups | ForEach-Object { $_.Items })
+    foreach ($it in $all) { Add-Member -InputObject $it -NotePropertyName Recommended -NotePropertyValue $it.Selected -Force }
+    $allBytes = [long](($all | Measure-Object Bytes -Sum).Sum)
+    $recBytes = [long](($all | Where-Object { $_.Recommended } | Measure-Object Bytes -Sum).Sum)
+    $drives = @($all | Group-Object { Get-DriveOf $_ } | Sort-Object { ($_.Group | Measure-Object Bytes -Sum).Sum } -Descending)
+
+    $intro = New-Object Collections.Generic.List[string]
+    $intro.Add('')
+    $intro.Add('  ' + (Paint $G.Check 'Green') + '  ' + (Bold 'Scan complete') + (Paint (' in {0:N1}s' -f $Seconds) 'Dim'))
+    $intro.Add('')
+    $intro.Add('  ' + (Paint 'Found ' 'White') + (Bold (Format-Size $allBytes) 'Green') + (Paint ' you can free up' 'White'))
+    foreach ($d in $drives) {
+        $np = @($d.Group | Where-Object { $_.Kind -eq 'project' }).Count
+        $nc = @($d.Group | Where-Object { $_.Kind -eq 'cache' }).Count
+        $what = @()
+        if ($np) { $what += "$np project folder(s)" }
+        if ($nc) { $what += "$nc cache(s)" }
+        $intro.Add('     ' + (Paint ('{0,-6}' -f $d.Name) 'Cyan') + (Paint ('{0,10}' -f (Format-Size (($d.Group | Measure-Object Bytes -Sum).Sum))) 'Yellow') + '   ' + (Paint ($what -join ', ') 'Gray'))
+    }
+    if ($Skipped.Count) { $intro.Add('  ' + (Paint ("{0} folder(s) protected (tracked by git, private files, or can't be verified)" -f $Skipped.Count) 'Dim')) }
+
+    while ($true) {
+        $opts = New-Object Collections.Generic.List[object]
+        $opts.Add(@{ Id = 'rec'; Label = 'Clean everything recommended'; Right = (Format-Size $recBytes); Hint = 'safe defaults - caution items stay' })
+        if ($drives.Count -gt 1) { $opts.Add(@{ Id = 'drive'; Label = 'Clean one drive only'; Right = ''; Hint = 'pick ' + (($drives | ForEach-Object { $_.Name }) -join ', ') }) }
+        $opts.Add(@{ Id = 'pick'; Label = 'Let me choose'; Right = ''; Hint = 'tick groups or single folders' })
+        if ($Skipped.Count) { $opts.Add(@{ Id = 'prot'; Label = 'Show protected folders'; Right = ''; Hint = 'what DevSweep will not touch, and why' }) }
+        $opts.Add(@{ Id = 'exit'; Label = 'Exit without cleaning'; Right = ''; Hint = '' })
+
+        $c = Select-Option 'What would you like to do?' $intro.ToArray() $opts.ToArray()
+        if ($c -lt 0) { return $false }
+        $id = $opts[$c].Id
+        if ($id -eq 'exit') { return $false }
+        if ($id -eq 'prot') { Show-ProtectedPage $Skipped; continue }
+        if ($id -eq 'rec') { foreach ($it in $all) { $it.Selected = $it.Recommended } }
+        if ($id -eq 'drive') {
+            $dopts = @(foreach ($d in $drives) {
+                $rb = [long](($d.Group | Where-Object { $_.Recommended } | Measure-Object Bytes -Sum).Sum)
+                @{ Label = "Drive $($d.Name)"; Right = (Format-Size $rb); Hint = ('{0} item(s) recommended' -f @($d.Group | Where-Object { $_.Recommended }).Count) }
+            })
+            $k = Select-Option 'Which drive should be cleaned?' $intro.ToArray() $dopts
+            if ($k -lt 0) { continue }
+            $name = $drives[$k].Name
+            foreach ($it in $all) { $it.Selected = $it.Recommended -and ((Get-DriveOf $it) -eq $name) }
+        }
+        if ($id -eq 'pick') {
+            if (-not (Invoke-Picker $Groups)) { continue }
+        }
+        if ((Confirm-Clean $Groups) -eq 'yes') { return $true }
+    }
 }
 
 # --------------------------------------------------------------------------------------
@@ -1323,10 +1958,14 @@ function Invoke-Main {
     if ($Version) { Write-Output "$script:AppName $script:AppVersion - Made By $script:Author (github.com/$script:GitHubUser)"; return }
 
     $isHelp = $Help -or ($Path -and ($Path[0] -in @('help', '/?', '-h', '--help')))
-    if (-not $NoBanner -and -not $script:Quiet) {
-        try { Initialize-Engine } catch { }
-        Show-Banner
+    $interactive = $false
+    try { $interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected } catch { }
+    try { Initialize-Engine; Initialize-Fancy } catch { }
+    if ($script:Fancy) {
+        if ($NoBanner) { [Console]::Write("$script:E[2J$script:E[H"); Write-Frame @() -Compact } else { Show-Intro }
     }
+    elseif (-not $NoBanner -and -not $script:Quiet) { Show-Banner }
+    if ($script:Fancy -and ($isHelp -or $Update -or $Uninstall)) { [Console]::Write("$script:E[?25h") }
     if ($isHelp) { Show-Help; return }
     if ($Update) { Invoke-SelfUpdate; return }
     if ($Uninstall) { Invoke-Uninstall; return }
@@ -1343,6 +1982,14 @@ function Invoke-Main {
     $doProjects = $Projects -or -not $Caches
     $doCaches = $Caches -or (-not $Projects -and -not $Path)
 
+    # Nothing specified on the command line: ask where to look.
+    $useMenus = $script:Fancy -and $interactive -and -not $DryRun -and -not $Yes -and -not $Gui
+    if ($useMenus -and -not $paths -and -not $Projects -and -not $Caches) {
+        $scope = Select-ScanScope
+        if (-not $scope) { Write-Frame @(); W '  Nothing was deleted.' DarkGray; Show-Footer; return }
+        $paths = @($scope.Paths); $doProjects = $scope.Projects; $doCaches = $scope.Caches
+    }
+
     $roots = @()
     if ($paths) {
         foreach ($p in $paths) {
@@ -1353,7 +2000,7 @@ function Invoke-Main {
     }
     else { $roots = Get-DefaultRoots }
 
-    if ($doProjects) {
+    if ($doProjects -and -not $script:Fancy) {
         W '  Scanning ' DarkGray -NoNewline; W ($roots -join ', ') White
         if ($excludes) { W ('  Excluding ' + ($excludes -join ', ')) DarkGray }
     }
@@ -1382,6 +2029,29 @@ function Invoke-Main {
         return
     }
 
+    if ($script:Fancy) { Write-Frame @() }
+    $groups = $null
+    if ($usable) { $groups = Get-Groups $usable }
+
+    if ($useMenus -and $usable) {
+        $go = Invoke-FancyResults $groups $skipped $elapsed.TotalSeconds
+        $selected = @($groups | ForEach-Object { $_.Items } | Where-Object { $_.Selected })
+        if (-not $go -or -not $selected) {
+            Write-Frame @()
+            W '  Nothing was deleted.' DarkGray
+            if ($doCaches) { Show-Insights }
+            Show-Footer
+            return
+        }
+        $before = Get-FreeSpace
+        $logFile = Invoke-Clean $selected
+        Write-Frame @() -NoClip
+        Show-Results $selected $before $logFile
+        if ($doCaches) { Show-Insights }
+        Show-Footer
+        return
+    }
+
     W ("  Scan finished in {0:N1}s" -f $elapsed.TotalSeconds) DarkGray
     if (-not $usable) {
         W ''
@@ -1391,10 +2061,6 @@ function Invoke-Main {
         Show-Footer
         return
     }
-
-    $groups = Get-Groups $usable
-    $interactive = $false
-    try { $interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected } catch { }
 
     $proceed = $false
     if ($DryRun -or (-not $interactive -and -not $Yes)) {
@@ -1460,6 +2126,7 @@ function Invoke-Main {
 
     $before = Get-FreeSpace
     $logFile = Invoke-Clean $selected
+    if ($script:Fancy) { Write-Frame @() -NoClip }
     Show-Results $selected $before $logFile
     if ($doCaches) { Show-Insights }
     Show-Footer
@@ -1472,4 +2139,7 @@ try {
     $OutputEncoding = New-Object System.Text.UTF8Encoding $false
 } catch { }
 try { Invoke-Main }
-finally { if ($prevOut) { try { [Console]::OutputEncoding = $prevOut } catch { } } }
+finally {
+    if ($script:Fancy) { try { [Console]::Write("$script:E[0m$script:E[?25h") } catch { } }
+    if ($prevOut) { try { [Console]::OutputEncoding = $prevOut } catch { } }
+}
