@@ -51,7 +51,7 @@ param(
 #  Identity
 # --------------------------------------------------------------------------------------
 $script:AppName    = 'DevSweep'
-$script:AppVersion = '1.1.0'
+$script:AppVersion = '1.1.1'
 $script:Author     = 'Savan Gadhiya'
 $script:GitHubUser = 'savangadhiya2003'
 $script:RepoSlug   = 'savangadhiya2003/devsweep'
@@ -112,6 +112,8 @@ namespace DevSweepCore
         [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int nStdHandle);
         [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr h, out uint mode);
         [DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr h, uint mode);
+
+        static void Report(Action<long> cb, long v) { try { cb(v); } catch { } }
 
         public static bool EnableVirtualTerminal()
         {
@@ -249,7 +251,7 @@ namespace DevSweepCore
                 KeyValuePair<string, int> cur = stack.Pop();
                 string dir = cur.Key;
                 visited++;
-                if (progress != null && Environment.TickCount - last > 60) { last = Environment.TickCount; progress(dir, visited, found.Count); }
+                if (progress != null && Environment.TickCount - last > 60) { last = Environment.TickCount; try { progress(dir, visited, found.Count); } catch { } }
                 if (skipP.ContainsKey(Norm(dir))) continue;
                 if (File.Exists(System.IO.Path.Combine(dir, ".devsweepignore"))) continue;
 
@@ -309,7 +311,7 @@ namespace DevSweepCore
                         if (fi.LastWriteTimeUtc > cutoffUtc) continue;
                         m.Files++;
                         m.Bytes += ((FileInfo)fi).Length;
-                        if (progress != null && (m.Files & 127) == 0 && Environment.TickCount - last > 60) { last = Environment.TickCount; progress(m.Bytes); }
+                        if (progress != null && (m.Files & 127) == 0 && Environment.TickCount - last > 60) { last = Environment.TickCount; Report(progress, m.Bytes); }
                         if (sensitive != null && m.Sensitive.Count < 25)
                             foreach (string p in sensitive)
                                 if (WildMatch(fi.Name, p)) { m.Sensitive.Add(fi.FullName.Substring(root.Length).TrimStart('\\')); break; }
@@ -399,7 +401,7 @@ namespace DevSweepCore
                         File.SetAttributes(fi.FullName, FileAttributes.Normal);
                     File.Delete(fi.FullName);
                     r.Bytes += len; r.Files++;
-                    if (r.Progress != null && Environment.TickCount - r.Last > 60) { r.Last = Environment.TickCount; r.Progress(r.Bytes); }
+                    if (r.Progress != null && Environment.TickCount - r.Last > 60) { r.Last = Environment.TickCount; Report(r.Progress, r.Bytes); }
                 }
                 catch (Exception e) { empty = false; Fail(r, e); }
             }
@@ -689,7 +691,7 @@ function Update-Activity {
     $lines.Add('')
     $lines.Add('  ' + (Paint $spin 'Cyan') + '  ' + (Bold $script:Act.Title) + '   ' + (Paint ('{0:N1}s' -f (($now - $script:Act.Start) / 1000)) 'Dim'))
     $lines.Add('')
-    $pct = ''; if ($Frac -ge 0) { $pct = '  ' + (Bold ('{0,3:N0}%' -f ([Math]::Min(1, $Frac) * 100))) }
+    $pct = ''; if ($Frac -ge 0) { $pct = '  ' + (Bold ('{0,3:N0}%' -f ([Math]::Min([double]1, [double]$Frac) * 100))) }
     $lines.Add('  ' + (Get-Bar $Frac $barW $tick) + $pct)
     $lines.Add('')
     foreach ($s in $Stats) { $lines.Add('  ' + $s) }
@@ -1788,7 +1790,7 @@ function Invoke-Clean($Selected) {
     $onBytes = [Action[long]] {
         param($b)
         $sofar = $script:CleanDone + $b
-        Update-Activity -Detail $script:CleanPath -Frac ($sofar / [Math]::Max(1, $script:CleanTotal)) -Stats @(
+        Update-Activity -Detail $script:CleanPath -Frac ([double]$sofar / [Math]::Max([double]1, [double]$script:CleanTotal)) -Stats @(
             ((Paint 'Freed  ' 'Gray') + (Bold (Format-Size $sofar) 'Green') + (Paint (' of ' + (Format-Size $script:CleanTotal)) 'Gray') +
              (Paint '      Item  ' 'Gray') + (Bold ('{0} / {1}' -f $script:CleanIndex, $script:CleanCount))))
     }
@@ -1806,12 +1808,12 @@ function Invoke-Clean($Selected) {
         elseif ($it.Run) {
             $before = $it.Bytes
             try { & $it.Run } catch { $it.Error = $_.Exception.Message }
-            if ($it.RuleId -eq 'docker') { $after = [Math]::Max(0, (Get-DockerBuildCacheBytes)) }
+            if ($it.RuleId -eq 'docker') { $after = [Math]::Max([long]0, [long](Get-DockerBuildCacheBytes)) }
             else {
                 $after = [long]0
                 foreach ($p in $it.Paths) { $after += ([DevSweepCore.Engine]::Measure($p, $null, $null, [DateTime]::MaxValue, $null)).Bytes }
             }
-            $it.Freed = [Math]::Max(0, $before - $after)
+            $it.Freed = [Math]::Max([long]0, [long]$before - [long]$after)
         }
         else {
             $cutoff = [DateTime]::MaxValue
