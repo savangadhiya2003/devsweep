@@ -1,0 +1,13 @@
+name: safety-tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Safety tests (${{ matrix.shell }})
+        shell: ${{ matrix.shell }}
+        run: ./tests/Safety.Tests.ps1
